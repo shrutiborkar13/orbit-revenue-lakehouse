@@ -9,20 +9,40 @@ Pipelines, PySpark, SQL, Python, Databricks Jobs, AI/BI dashboards, Genie, Power
 
 > All data is generated. Orbit Cloud is fictional.
 
+## Architecture
+
+```mermaid
+flowchart LR
+  G["Python generator<br/>one simulated day per run"] --> V[("Volume<br/>orbit.landing.files")]
+  subgraph P["One Lakeflow Declarative Pipeline"]
+    B["Bronze<br/>9 Auto Loader streaming tables"] --> S["Silver<br/>AUTO CDC, SCD1/SCD2,<br/>dedup, quarantine"]
+    S --> GD["Gold<br/>15 finance tables (SQL)"]
+  end
+  V --> B
+  GD --> R["Reconcile<br/>13 checks -> orbit.ops"]
+  GD --> D["AI/BI dashboard<br/>Orbit Revenue"]
+  GD --> GE["Genie space<br/>Ask Orbit Finance"]
+  GD --> PB["Power BI<br/>MRR bridge"]
+```
+
+The daily Job `orbit_daily` runs generate_day -> pipeline -> reconcile -> refresh_dashboard. Metric
+definitions are written once in [docs/metrics.md](docs/metrics.md) and used word for word by Genie.
+
 ## Status
 
 | Week | Scope | Status |
 | --- | --- | --- |
 | 1 | Data generator, landing zone, bronze ingestion | Done |
 | 2 | Silver: CDC, SCD Type 2, dedup, data quality | Done |
-| 3 | Gold finance tables, reconciliation, daily Job | In progress |
-| 4 | Dashboard, Genie, Power BI, docs | Planned |
+| 3 | Gold finance tables, reconciliation, daily Job | Done |
+| 4 | Dashboard, Genie, Power BI, docs | Done |
 
 ## Repository layout
 
 ```
 generator/          Python data generator (stdlib + PyYAML), fully unit-tested
 lakehouse/          Silver spec, finance rules, and reference calculations used by the checks (unit-tested)
+bi/                 Every SQL query the dashboard, Genie and the CFO memo use, as named blocks
 jobs/               Notebooks run by the daily Job (reconciliation)
 notebooks/          Databricks notebooks that run the generator
 pipeline/           Lakeflow Declarative Pipeline source: bronze.py, silver.py, gold_*.sql
@@ -54,12 +74,17 @@ Run the generator locally:
 
 ```bash
 pip install pyyaml pytest
-pytest                                   # 72 tests, about 20 seconds
+pytest                                   # 95 tests, about 20 seconds
 python -m generator.generate_day --date 2026-12-01 --root ./out --n-customers 500
 python -m generator.backfill --root ./out --n-customers 500 --events-per-customer-day 50
 ```
 
-## Week 1 setup in Databricks
+## Run it from scratch in Databricks
+
+Steps 1 to 6 set up ingestion; the sections below add silver, gold, the Job and the front ends. The pipeline's
+source is the whole `pipeline/` folder, so every file in it (bronze, silver, gold) runs in one pipeline.
+
+### Week 1 setup
 
 1. In Catalog Explorer create the catalog `orbit` with **Use default storage**, then run
    `setup/00_create_catalog.sql` in the SQL editor.
@@ -74,7 +99,7 @@ python -m generator.backfill --root ./out --n-customers 500 --events-per-custome
 **Bronze design:** every column stays a string and usage events are stored as raw text lines, so nothing
 is lost at ingestion. Parsing, typing, deduplication and quarantine happen in silver.
 
-## Week 2: silver
+### Week 2: silver
 
 `pipeline/silver.py` builds silver from the rules in `lakehouse/silver_spec.py`:
 
@@ -96,7 +121,7 @@ versions, invoice statuses, counts, and that every bronze row is either clean or
 the record that created it, like clock skew between systems. CDC orders by timestamp, so silver keeps the
 record with the newest timestamp; the check expects exactly that.
 
-## Week 3: gold (finance)
+### Week 3: gold (finance)
 
 Gold tables are SQL materialized views in the same pipeline (`pipeline/gold_*.sql`), all in USD:
 
@@ -123,3 +148,20 @@ invoices fully scheduled, keys unique, FX complete) and writes `orbit.ops.reconc
 extra periods belong to customers who changed plan partway through a billing period: the simulated billing
 system prices the whole period as if the new plan had applied from day one, so it under-bills. Gold measures
 actual usage per day, so it catches this systematic leak.
+
+### Week 4: dashboard, Genie and Power BI
+
+`pipeline/gold_bi.sql` adds two views for the front ends: `mrr_bridge_steps` (the bridge as one row per
+step, for waterfalls) and `renewals_due` (contracts ending in the next 90 days with current MRR and overdue AR).
+
+Every query a front end uses is a named block in `bi/`: unit tests check that each one only reads tables the
+pipeline defines, and `tests/databricks/check_bi` runs them all in the workspace.
+
+| Front end | Built from | Guide |
+| --- | --- | --- |
+| AI/BI dashboard "Orbit Revenue": Executive, MRR bridge, Budget vs actual, Cash and risk | `bi/dashboard_datasets.sql` | [docs/dashboard.md](docs/dashboard.md) |
+| Genie space "Ask Orbit Finance" | `bi/genie/instructions.md`, 10 example queries, 10 benchmarks | [bi/genie/instructions.md](bi/genie/instructions.md) |
+| Power BI MRR bridge page | gold tables over the SQL warehouse | [docs/powerbi.md](docs/powerbi.md) |
+| CFO memo | `bi/cfo_memo_numbers.sql` | |
+
+Headline numbers always use the latest complete month; the running month is flagged `is_partial`.
