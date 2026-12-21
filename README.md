@@ -14,17 +14,18 @@ Pipelines, PySpark, SQL, Python, Databricks Jobs, AI/BI dashboards, Genie, Power
 | Week | Scope | Status |
 | --- | --- | --- |
 | 1 | Data generator, landing zone, bronze ingestion | Done |
-| 2 | Silver: CDC, SCD Type 2, dedup, data quality | In progress |
-| 3 | Gold finance tables, reconciliation, daily Job | Planned |
+| 2 | Silver: CDC, SCD Type 2, dedup, data quality | Done |
+| 3 | Gold finance tables, reconciliation, daily Job | In progress |
 | 4 | Dashboard, Genie, Power BI, docs | Planned |
 
 ## Repository layout
 
 ```
 generator/          Python data generator (stdlib + PyYAML), fully unit-tested
-lakehouse/          Silver spec (types, rules, CDC) and the expected silver state, both unit-tested
+lakehouse/          Silver spec, finance rules, and reference calculations used by the checks (unit-tested)
+jobs/               Notebooks run by the daily Job (reconciliation)
 notebooks/          Databricks notebooks that run the generator
-pipeline/           Lakeflow Declarative Pipeline source (bronze.py, silver.py; gold later)
+pipeline/           Lakeflow Declarative Pipeline source: bronze.py, silver.py, gold_*.sql
 setup/              Unity Catalog setup SQL
 tests/unit/         Generator unit tests (pytest, no Spark needed)
 tests/integration/  Generator end-to-end tests (files, manifests, determinism)
@@ -53,7 +54,7 @@ Run the generator locally:
 
 ```bash
 pip install pyyaml pytest
-pytest                                   # 59 tests, about 16 seconds
+pytest                                   # 72 tests, about 20 seconds
 python -m generator.generate_day --date 2026-12-01 --root ./out --n-customers 500
 python -m generator.backfill --root ./out --n-customers 500 --events-per-customer-day 50
 ```
@@ -94,3 +95,26 @@ versions, invoice statuses, counts, and that every bronze row is either clean or
 **Known source quirk:** on a subscription's first simulated day, a change can carry a timestamp earlier than
 the record that created it, like clock skew between systems. CDC orders by timestamp, so silver keeps the
 record with the newest timestamp; the check expects exactly that.
+
+## Week 3: gold (finance)
+
+Gold tables are SQL materialized views in the same pipeline (`pipeline/gold_*.sql`), all in USD:
+
+| Gold table | Answers |
+| --- | --- |
+| `fct_mrr_monthly` | MRR per customer at each month end (from subscription history), with region and segment then |
+| `mrr_bridge` | Opening + new + reactivation + expansion - contraction - churn = closing, by month, region, segment |
+| `retention_monthly` | Trailing 12-month NRR, GRR and logo retention by starting segment |
+| `fct_invoices`, `revenue_schedule`, `revenue_monthly` | Invoices in USD; revenue recognized evenly over the service or usage period; billed and deferred revenue |
+| `ar_aging`, `dso_monthly`, `unapplied_payments` | Open AR by invoice and aging bucket at each month end; DSO; cash that matches no valid invoice |
+| `usage_leakage` | Overage owed (usage over the plan allowance) vs overage invoiced, per billing period |
+| `budget_vs_actual` | MRR and revenue vs budget by month, region and segment |
+| `kpi_monthly` | One row per month with the headline numbers |
+
+The finance rules are written down once in `lakehouse/finance.py` (unit-tested).
+`tests/databricks/check_gold` recomputes every monthly total in plain Python straight from the generator and
+compares it with gold. `jobs/reconcile` runs identity checks after every pipeline update (bridge balances,
+invoices fully scheduled, keys unique, FX complete) and writes `orbit.ops.reconciliation_checks`.
+
+**Daily Job `orbit_daily`:** `generate_day` (notebooks/02_generate_day) -> `pipeline` (orbit_pipeline) ->
+`reconcile` (jobs/reconcile). A failed reconciliation fails the Job and sends the failure email.
