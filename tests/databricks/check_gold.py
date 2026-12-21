@@ -3,7 +3,7 @@
 # MAGIC # Check gold against an independent calculation
 # MAGIC Replays the generator and computes the finance numbers in plain Python (`lakehouse/expected_gold.py`),
 # MAGIC then compares them month by month with the gold SQL: closing MRR, every MRR bridge line, recognized
-# MAGIC revenue, billing, deferred revenue, open AR, and the number of leaked billing periods.
+# MAGIC revenue, billing, deferred revenue, open AR, and the exact list of leaked billing periods.
 
 # COMMAND ----------
 
@@ -68,11 +68,14 @@ for m in ref["months"]:
         for line in ("opening", "new", "reactivation", "expansion", "contraction", "churn", "closing"):
             close(f"bridge {line}", m, ref["bridge"][m].get(line, 0), bridge[m][line] if m in bridge else 0)
 
-gold_leaked = spark.sql(f"SELECT count_if(is_leaked) n FROM {G}.usage_leakage").collect()[0]["n"]
-ref_leaked = ref["leaked_periods"]
-print(f"Leaked billing periods: reference {ref_leaked}, gold {gold_leaked}")
-if abs(gold_leaked - ref_leaked) > max(2, ref_leaked * 0.1):
-    problems.append(f"leaked periods: expected about {ref_leaked}, gold {gold_leaked}")
+gold_leaked = {(r["subscription_id"], r["usage_start"].isoformat()) for r in spark.sql(
+    f"SELECT subscription_id, usage_start FROM {G}.usage_leakage WHERE is_leaked").collect()}
+ref_leaked = ref["leaked"]
+print(f"Leaked billing periods: reference {len(ref_leaked)}, gold {len(gold_leaked)}")
+for sid, start in sorted(ref_leaked - gold_leaked)[:20]:
+    problems.append(f"leaked period missing in gold: {sid} from {start}")
+for sid, start in sorted(gold_leaked - ref_leaked)[:20]:
+    problems.append(f"leaked period in gold but not in reference: {sid} from {start}")
 
 print(f"Compared {len(ref['months'])} months.")
 for p in problems[:60]:

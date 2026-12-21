@@ -9,7 +9,10 @@ from collections import defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 
-from generator.billing import billing_candidates, payment_records_on
+from generator.billing import payment_records_on
+from generator.catalog import PLANS, add_months
+from generator.usage import daily_rate
+from generator.world import subscription_on
 from generator.config import Config
 from generator.fx_budget import fx_rate
 from generator.rng import daterange
@@ -123,15 +126,8 @@ def expected_gold(cfg: Config, through: date) -> dict:
         deferred[m] = d_total
         open_ar[m] = ar_total
 
-    # ---- leakage: billing periods with overage owed but not on a valid invoice ----
-    leaked = 0
-    for day in daterange(cfg.history_start, through):
-        for cand in billing_candidates(cfg, world, day):
-            if cand["_true_overage_usd"] <= Decimal("0.01") or not cand["usage_period_start"]:
-                continue
-            final = invoices.get(cand["invoice_id"]) or invoices.get(cand["invoice_id"] + "-R")
-            if final is None or final["overage_amount"] == 0:
-                leaked += 1
+    # ---- leakage: overage owed on actual usage but not on a valid invoice ----
+    leaked = leaked_periods(cfg, world, through, invoices)
 
     return {
         "months": [m.isoformat() for m in months],
@@ -141,5 +137,59 @@ def expected_gold(cfg: Config, through: date) -> dict:
         "billed": {m.isoformat(): billed[m] for m in months},
         "deferred": {m.isoformat(): v for m, v in deferred.items()},
         "open_ar": {m.isoformat(): v for m, v in open_ar.items()},
-        "leaked_periods": leaked,
+        "leaked_periods": len(leaked),
+        "leaked": leaked,
     }
+
+
+def _timelines(world: World) -> dict:
+    """subscription_id -> [(change_ts, record or None for a delete)] sorted by change_ts, as SCD2 history holds it."""
+    out: dict = {}
+    for e in world.events:
+        if e.entity == "subscription":
+            out.setdefault(e.key, []).append((e.change_ts, None if e.op == "D" else e.record))
+    for v in out.values():
+        v.sort(key=lambda x: x[0])
+    return out
+
+
+def _as_of(timeline: list, ts: datetime):
+    current = None
+    for change_ts, record in timeline:
+        if change_ts > ts:
+            break
+        current = record
+    return current
+
+
+def leaked_periods(cfg: Config, world: World, through: date, invoices: dict) -> set:
+    """Billing periods where overage was owed on actual usage but no valid invoice charged any overage.
+
+    Same rule as gold.usage_leakage: every monthly anniversary from the subscription start, usage period =
+    previous anniversary to the day before the bill day (from history_start), plan and status as of the end
+    of the bill day, usage = what the customer actually used each day (the plan in effect that day).
+    """
+    by_period = {(r["subscription_id"], r["usage_period_start"]): r for r in invoices.values() if r["usage_period_start"]}
+    leaked = set()
+    for sid, timeline in _timelines(world).items():
+        start = next(r["start_date"] for _, r in timeline if r)
+        n = 1
+        while (bill := add_months(start, n)) <= through:
+            usage_start = add_months(start, n - 1)
+            n += 1
+            if usage_start < cfg.history_start:
+                continue
+            sub = _as_of(timeline, _end_ts(bill))
+            if not sub or sub["status"] != "ACTIVE":
+                continue
+            calls = 0
+            for d in daterange(usage_start, bill - timedelta(days=1)):
+                day_sub = subscription_on(world, sid, d)
+                if day_sub and day_sub["status"] == "ACTIVE":
+                    calls += daily_rate(cfg, day_sub, d)["api_calls"]
+            plan = PLANS[sub["plan_id"]]
+            owed = (Decimal(max(0, calls - plan.included_api_calls)) / 1000 * plan.overage_per_1k_usd).quantize(Decimal("0.01"))
+            inv = by_period.get((sid, usage_start))
+            if owed > Decimal("0.01") and (inv is None or inv["overage_amount"] == 0):
+                leaked.add((sid, usage_start.isoformat()))
+    return leaked

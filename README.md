@@ -107,7 +107,7 @@ Gold tables are SQL materialized views in the same pipeline (`pipeline/gold_*.sq
 | `retention_monthly` | Trailing 12-month NRR, GRR and logo retention by starting segment |
 | `fct_invoices`, `revenue_schedule`, `revenue_monthly` | Invoices in USD; revenue recognized evenly over the service or usage period; billed and deferred revenue |
 | `ar_aging`, `dso_monthly`, `unapplied_payments` | Open AR by invoice and aging bucket at each month end; DSO; cash that matches no valid invoice |
-| `usage_leakage` | Overage owed (usage over the plan allowance) vs overage invoiced, per billing period |
+| `usage_leakage` | Overage owed on actual usage vs overage invoiced, per billing period |
 | `budget_vs_actual` | MRR and revenue vs budget by month, region and segment |
 | `kpi_monthly` | One row per month with the headline numbers |
 
@@ -118,3 +118,8 @@ invoices fully scheduled, keys unique, FX complete) and writes `orbit.ops.reconc
 
 **Daily Job `orbit_daily`:** `generate_day` (notebooks/02_generate_day) -> `pipeline` (orbit_pipeline) ->
 `reconcile` (jobs/reconcile). A failed reconciliation fails the Job and sends the failure email.
+
+**Finding from the leakage check:** gold flags more unbilled overage than the ~3% planted in the generator. The
+extra periods belong to customers who changed plan partway through a billing period: the simulated billing
+system prices the whole period as if the new plan had applied from day one, so it under-bills. Gold measures
+actual usage per day, so it catches this systematic leak.
