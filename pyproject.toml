@@ -1,0 +1,12 @@
+[project]
+name = "orbit-revenue-lakehouse"
+version = "0.1.0"
+description = "Revenue intelligence lakehouse on Databricks for a simulated SaaS company"
+requires-python = ">=3.10"
+dependencies = ["pyyaml>=6"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit", "tests/integration"]

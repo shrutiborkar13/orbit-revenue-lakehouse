@@ -1,0 +1,13 @@
+# Orbit Cloud data generator settings. Any key can be overridden from the CLI or a notebook widget.
+seed: 42
+n_customers: 8000              # use 500 for development runs
+events_per_customer_day: 250   # ~2M usage events per day at 8,000 customers
+history_start: "2025-06-01"
+live_start: "2026-12-01"
+raw_usage_days: 30             # raw usage events kept for the last N backfill days
+mess:
+  duplicate_events: 0.005
+  late_events: 0.02
+  malformed_events: 0.001
+  missing_currency: 0.002
+  unmatched_payments: 0.01
