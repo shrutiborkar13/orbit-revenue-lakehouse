@@ -13,8 +13,8 @@ Pipelines, PySpark, SQL, Python, Databricks Jobs, AI/BI dashboards, Genie, Power
 
 | Week | Scope | Status |
 | --- | --- | --- |
-| 1 | Data generator, landing zone, bronze ingestion | In progress |
-| 2 | Silver: CDC, SCD Type 2, dedup, data quality | Planned |
+| 1 | Data generator, landing zone, bronze ingestion | Done |
+| 2 | Silver: CDC, SCD Type 2, dedup, data quality | In progress |
 | 3 | Gold finance tables, reconciliation, daily Job | Planned |
 | 4 | Dashboard, Genie, Power BI, docs | Planned |
 
@@ -22,8 +22,9 @@ Pipelines, PySpark, SQL, Python, Databricks Jobs, AI/BI dashboards, Genie, Power
 
 ```
 generator/          Python data generator (stdlib + PyYAML), fully unit-tested
+lakehouse/          Silver spec (types, rules, CDC) and the expected silver state, both unit-tested
 notebooks/          Databricks notebooks that run the generator
-pipeline/           Lakeflow Declarative Pipeline source (bronze now; silver and gold later)
+pipeline/           Lakeflow Declarative Pipeline source (bronze.py, silver.py; gold later)
 setup/              Unity Catalog setup SQL
 tests/unit/         Generator unit tests (pytest, no Spark needed)
 tests/integration/  Generator end-to-end tests (files, manifests, determinism)
@@ -52,7 +53,7 @@ Run the generator locally:
 
 ```bash
 pip install pyyaml pytest
-pytest                                   # 46 tests, about 7 seconds
+pytest                                   # 59 tests, about 16 seconds
 python -m generator.generate_day --date 2026-12-01 --root ./out --n-customers 500
 python -m generator.backfill --root ./out --n-customers 500 --events-per-customer-day 50
 ```
@@ -71,3 +72,25 @@ python -m generator.backfill --root ./out --n-customers 500 --events-per-custome
 
 **Bronze design:** every column stays a string and usage events are stored as raw text lines, so nothing
 is lost at ingestion. Parsing, typing, deduplication and quarantine happen in silver.
+
+## Week 2: silver
+
+`pipeline/silver.py` builds silver from the rules in `lakehouse/silver_spec.py`:
+
+| Silver table | How it is built |
+| --- | --- |
+| `subscriptions`, `subscriptions_history` | AUTO CDC from subscription changes, ordered by `change_ts`, deletes applied; SCD Type 1 and Type 2 |
+| `invoices`, `contracts` | AUTO CDC, SCD Type 1 (voids, re-issues and PAID updates applied in order) |
+| `dim_customer` | AUTO CDC, SCD Type 2 (segment and industry history) |
+| `usage_events` | JSON parsed from bronze text, duplicates dropped within a 4-day watermark |
+| `usage_daily` | Materialized view: history summaries, then daily totals of raw events |
+| `payments`, `fx_rates`, `budget`, `usage_daily_history` | Typed streaming tables |
+| `quarantine_<feed>` | Rows that failed a rule, with `_failed_rules` |
+
+Every rule is also an expectation, so pass and fail counts show in the pipeline UI.
+`tests/databricks/check_silver` replays the generator and checks silver against it: current state, history
+versions, invoice statuses, counts, and that every bronze row is either clean or quarantined.
+
+**Known source quirk:** on a subscription's first simulated day, a change can carry a timestamp earlier than
+the record that created it, like clock skew between systems. CDC orders by timestamp, so silver keeps the
+record with the newest timestamp; the check expects exactly that.
